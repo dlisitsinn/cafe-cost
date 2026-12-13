@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#123c35">
+<title>Себестоимость кафе</title>
+<style>
+:root{font:16px system-ui,sans-serif;color:#18332e;background:#f1f5f2;--green:#14634f;--line:#d6e2db}
+*{box-sizing:border-box}body{margin:0}header{background:#123c35;color:white;padding:32px 18px 25px}header div,main{max-width:640px;margin:auto}h1{font-size:clamp(27px,6vw,38px);margin:0}header p{color:#d1e9dd;margin:7px 0 0}main{padding:16px 14px 40px}nav,.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}nav{background:#e1ebe5;padding:5px;border-radius:14px}nav button{flex:1}button,select,input{font:inherit;border-radius:9px;min-height:46px}button{border:0;padding:9px 14px;background:#e4eee8;color:#164e40;font-weight:650;cursor:pointer}button.primary,nav [aria-pressed=true]{background:var(--green);color:white}.wide{width:100%}button:disabled{opacity:.55;cursor:default}section{margin-top:16px}.card{background:white;border:1px solid var(--line);border-radius:15px;padding:15px;margin:10px 0;overflow-wrap:anywhere}.spread{justify-content:space-between}h2,h3,p{margin:0 0 9px}h2{font-size:22px}h3{font-size:18px}.muted,small{color:#49655c}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}label{display:block;font-weight:600;margin-bottom:10px}input,select{display:block;width:100%;margin-top:5px;padding:8px 10px;border:1px solid #aebfb5;background:white;color:inherit}select{appearance:none;padding-right:32px;background-image:linear-gradient(45deg,transparent 50%,#375c50 50%),linear-gradient(135deg,#375c50 50%,transparent 50%);background-position:calc(100% - 17px) 20px,calc(100% - 12px) 20px;background-size:5px 5px;background-repeat:no-repeat}output{font-weight:750}.totals{background:#e3f2e9;border-radius:12px;padding:12px;margin:10px 0}.totals p:last-child{margin-bottom:0}.danger{color:#982e36;background:#fae9e9}.ingredient{border:1px solid var(--line);border-radius:12px;padding:10px;margin:10px 0}.ingredient input,.ingredient select{margin-bottom:8px}details{margin-top:20px}summary{cursor:pointer;font-weight:650}details p{margin-top:10px}#notice:empty{display:none}#notice{margin-top:10px}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #d17e19;outline-offset:2px}[hidden]{display:none!important}
+</style>
+<header><div><h1>Себестоимость кафе</h1><p>Продукты, блюда и цены для меню</p></div></header>
+<main>
+<p id="notice" role="status"></p>
+<form class="card" id="access" hidden><h2>Доступ к базе кафе</h2><label>Код доступа<input id="accessCode" type="password" required autocomplete="current-password" autocapitalize="off"></label><button class="primary wide">Открыть базу</button></form>
+<div id="workspace" hidden>
+<nav aria-label="Разделы"><button id="productsTab" aria-pressed="true">Продукты</button><button id="recipesTab" aria-pressed="false">Блюда</button></nav>
+<div class="card" id="migration" hidden><p>На этом устройстве есть данные из прежней версии.</p><div class="row"><button id="moveData">Перенести в общую базу</button><button id="oldBackup">Скачать прежние данные</button></div></div>
+<section id="screen"></section>
+<details><summary>Резервная копия</summary><p class="muted">Продукты и блюда хранятся в общей базе. Загрузка копии заменяет данные для всей команды.</p><div class="row"><button id="backup">Скачать копию</button><button id="restore">Загрузить копию</button></div><input id="file" type="file" accept=".json,application/json" hidden></details>
+</div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const key = 'cafe-cost-v1';
+const units = {g:['г','kg',1000],kg:['кг','kg',1],ml:['мл','l',1000],l:['л','l',1],pcs:['шт.','pcs',1]};
+const amount = (quantity, unit) => quantity / units[unit][2];
+const rate = product => product.price / amount(product.quantity, product.unit);
+const money = new Intl.NumberFormat('ru-RU',{style:'currency',currency:'RUB',maximumFractionDigits:2}).format;
+const number = new Intl.NumberFormat('ru-RU',{maximumFractionDigits:6}).format;
+const parse = value => /^\d+(?:[.,]\d+)?$/.test(value.trim()) ? Number(value.replace(',','.')) : NaN;
+const nonnegative = value => Number.isFinite(value) && value >= 0;
+const positive = value => nonnegative(value) && value > 0;
+const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const id = () => globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2);
+const exists = (obj, key) => Object.hasOwn(obj,key);
+const option = (value,label,selected) => `<option value="${esc(value)}" ${value === selected ? 'selected' : ''}>${esc(label)}</option>`;
+const options = (selected, family) => Object.keys(units).filter(unit => !family || units[unit][1] === family).map(unit => option(unit,units[unit][0],selected)).join('');
+const total = (cost, markup) => cost * (1 + markup / 100);
+const lineCost = (product, line) => rate(product) * amount(line.quantity,line.unit);
+function valid(data) {
+  if (!data || data.version !== 1 || !Array.isArray(data.products) || !Array.isArray(data.recipes)) return false;
+  const ids = new Set();
+  const record = item => {
+    if (!item || typeof item.id !== 'string' || !item.id || ids.has(item.id) || typeof item.name !== 'string' || !item.name.trim()) return false;
+    ids.add(item.id);
+    return true;
+  };
+  return data.products.every(p => record(p) && exists(units,p.unit) && positive(p.quantity) && nonnegative(p.price) && nonnegative(rate(p))) &&
+    data.recipes.every(r => record(r) && nonnegative(r.markup) && Array.isArray(r.lines) && r.lines.length && r.lines.every(line => {
+      const p = line && data.products.find(p => p.id === line.product);
+      return p && exists(units,line.unit) && units[p.unit][1] === units[line.unit][1] && positive(line.quantity) && nonnegative(lineCost(p,line));
+    }) && nonnegative(total(r.lines.reduce((sum,line) => sum + lineCost(data.products.find(p => p.id === line.product),line),0),r.markup)));
+}
+const empty = {version:1,products:[],recipes:[]};
+let data = empty;
+let tab = 'products';
+let revision = -1;
+let busy = false;
+let refreshing = false;
+let oldData;
+const accessKey = 'cafe-shared-access-v1';
+const migrationKey = 'cafe-shared-migrated-v1';
+let code = new URLSearchParams(location.hash.slice(1)).get('access') || '';
+function notify(message) { $('notice').textContent = message; }
+try {
+  const saved = localStorage.getItem(key);
+  if (saved && !localStorage.getItem(migrationKey)) {
+    const previous = JSON.parse(saved);
+    if (valid(previous) && (previous.products.length || previous.recipes.length)) oldData = previous;
+  }
+} catch {}
+try { code ||= localStorage.getItem(accessKey) || ''; } catch {}
+const supabase = {url:'https://kgjzdprcwxgxutujruuw.supabase.co',publishableKey:'sb_publishable_UDPxPKI39KNb2dVpMboCkQ_yHR1ZEuv'};
+async function cloud(update) {
+  if (!supabase.url || !supabase.publishableKey) throw Error('Database configuration is missing');
+  const params = {access_code:code};
+  if (update) {
+    params.expected_revision = update.revision;
+    params.next_data = update.data;
+  }
+  const response = await fetch(supabase.url + '/rest/v1/rpc/cafe_sync',{
+    method:'POST',cache:'no-store',headers:{apikey:supabase.publishableKey,'Content-Type':'application/json'},
+    body:JSON.stringify(params)
+  });
+  if (!response.ok) return response;
+  const value = await response.json();
+  return {ok:!value.status,status:value.status ?? 200,json:async () => value};
+}
+const hasData = () => data.products.length || data.recipes.length;
+function showMigration() {
+  $('migration').hidden = !oldData;
+  $('moveData').hidden = !!hasData();
+}
+async function refresh(initial = false) {
+  if (!code || busy || refreshing || (!initial && ($('form') || document.hidden))) return;
+  refreshing = true;
+  try {
+    const response = await cloud();
+    if (response.status === 401) {
+      $('access').hidden = false;
+      notify('Проверьте код доступа или откройте ссылку команды заново.');
+      return;
+    }
+    if (!response.ok) throw Error();
+    const shared = await response.json();
+    if (!valid(shared.data) || !Number.isSafeInteger(shared.revision)) throw Error();
+    if (busy || $('form') || shared.revision < revision) return;
+    if (shared.revision !== revision) {
+      revision = shared.revision;
+      data = shared.data;
+      render();
+    }
+    $('access').hidden = true;
+    $('workspace').hidden = false;
+    showMigration();
+    try { localStorage.setItem(accessKey,code); } catch {}
+    if (initial) notify('');
+  } catch {
+    if (initial || revision < 0) {
+      $('access').hidden = false;
+      $('accessCode').value = code;
+      notify('Не удалось открыть общую базу. Проверьте подключение и повторите попытку.');
+    }
+  } finally {
+    refreshing = false;
+  }
+}
+async function save(next, message) {
+  if (busy || revision < 0) return false;
+  if (!valid(next)) {
+    notify('Проверьте числа и единицы измерения. Данные не сохранены.');
+    return false;
+  }
+  busy = true;
+  const submit = $('form')?.querySelector('button.primary');
+  if (submit) submit.disabled = true;
+  try {
+    const response = await cloud({revision,data:next});
+    if (response.status === 409) {
+      notify('Базу только что обновили на другом устройстве. Ваши изменения ещё не сохранены. Скопируйте введённые значения, откройте запись заново и повторите правку.');
+      return false;
+    }
+    if (response.status === 413) {
+      notify('Данные слишком большие для загрузки.');
+      return false;
+    }
+    if (!response.ok) throw Error();
+    const saved = await response.json();
+    revision = saved.revision;
+    data = next;
+    render();
+    showMigration();
+    notify(message);
+    return true;
+  } catch {
+    notify('Не удалось подтвердить сохранение. Проверьте интернет и повторите попытку.');
+    return false;
+  } finally {
+    busy = false;
+    if (submit) submit.disabled = false;
+    if (!$('form')) void refresh();
+  }
+}
+const product = id => data.products.find(p => p.id === id);
+const recipeCost = r => r.lines.reduce((sum,line) => sum + lineCost(product(line.product),line),0);
+function render() {
+  for (const name of ['products','recipes']) $(name+'Tab').setAttribute('aria-pressed',String(tab === name));
+  const products = tab === 'products';
+  const entries = products ? data.products : data.recipes;
+  $('screen').innerHTML = `<div class="row spread"><h2>${products?'Продукты':'Блюда'}</h2><button class="primary" id="add" ${!products && !data.products.length?'disabled':''}>${products?'Добавить продукт':'Создать блюдо'}</button></div>` +
+    (entries.length ? entries.map((entry,i) => `<article class="card"><h3>${esc(entry.name)}</h3>
+     ${products ? `<p><strong>${money(rate(entry))} за 1 ${units[units[entry.unit][1]][0]}</strong></p><p class="muted">${number(entry.quantity)} ${units[entry.unit][0]} · ${money(entry.price)}</p>` :
+     `<p>Себестоимость · <strong>${money(recipeCost(entry))}</strong></p><p>Цена в меню · <strong>${money(total(recipeCost(entry),entry.markup))}</strong></p>`}
+     <button data-edit="${i}" aria-label="Изменить: ${esc(entry.name)}">Изменить</button></article>`).join('') :
+    `<div class="card muted">${products?'Добавьте первый продукт и укажите цену упаковки.':data.products.length?'Создайте блюдо и выберите его ингредиенты.':'Сначала добавьте хотя бы один продукт в раздел «Продукты».'}</div>`);
+  const open = products ? editProduct : editRecipe;
+  $('add').onclick = () => open();
+  $('screen').querySelectorAll('[data-edit]').forEach(button => button.onclick = () => open(entries[Number(button.dataset.edit)]));
+}
+function editor(title, content, entry, remove) {
+  notify('');
+  $('screen').innerHTML = `<button id="back">К списку</button><form class="card" id="form" novalidate><h2>${title}</h2>${content}<button class="primary wide">Сохранить</button><p id="error" role="alert"></p>${entry?'<button type="button" class="danger" id="remove">Удалить</button>':''}</form>`;
+  $('back').onclick = () => { if (!busy) { notify(''); render(); void refresh(); } };
+  if (entry) $('remove').onclick = remove;
+  $('form').scrollIntoView({block:'nearest'});
+  return $('form');
+}
+function replace(entries, entry) {
+  return entries.some(item => item.id === entry.id) ? entries.map(item => item.id === entry.id ? entry : item) : [...entries,entry];
+}
+function editProduct(entry) {
+  const form = editor(entry?'Продукт':'Новый продукт',`<label>Название<input id="name" maxlength="100" placeholder="Например, горошек" value="${esc(entry?.name ?? '')}"></label>
+  <div class="grid"><label>Количество в упаковке<input id="qty" inputmode="decimal" placeholder="500" value="${entry?.quantity ?? ''}"></label>
+  <label>Единица<select id="unit">${options(entry?.unit ?? 'g')}</select></label></div>
+  <label>Цена упаковки, ₽<input id="price" inputmode="decimal" placeholder="400" value="${entry?.price ?? ''}"></label>
+  <p class="totals">Цена за ${'<span id="base"></span>'} · <output id="rate"></output></p>`,entry,() => {
+    if (used) { $('error').textContent = 'Продукт используется в блюдах. Сначала уберите его из рецептов.'; return; }
+    if (confirm('Удалить продукт?')) save({...data,products:data.products.filter(p => p.id !== entry.id)},'Продукт удалён.');
+  });
+  const used = entry && data.recipes.some(r => r.lines.some(line => line.product === entry.id));
+  if (used) $('unit').innerHTML = options(entry.unit,units[entry.unit][1]);
+  const read = () => ({id:entry?.id ?? id(),name:$('name').value.trim(),quantity:parse($('qty').value),unit:$('unit').value,price:parse($('price').value)});
+  const update = () => {
+    const p = read();
+    $('base').textContent = '1 ' + units[units[p.unit][1]][0];
+    $('rate').textContent = positive(p.quantity) && nonnegative(p.price) && nonnegative(rate(p)) ? money(rate(p)) : '—';
+  };
+  form.oninput = update;
+  form.onsubmit = event => {
+    event.preventDefault();
+    const p = read();
+    if (!p.name || !positive(p.quantity) || !nonnegative(p.price) || !nonnegative(rate(p))) {
+      $('error').textContent = 'Введите название, количество больше нуля и цену от 0 ₽.';
+      return;
+    }
+    save({...data,products:replace(data.products,p)},'Продукт сохранён.');
+  };
+  update();
+}
+function editRecipe(entry) {
+  const form = editor(entry?'Блюдо':'Новое блюдо',`<label>Название<input id="name" maxlength="100" placeholder="Например, Оливье" value="${esc(entry?.name ?? '')}"></label>
+  <h3>Ингредиенты на порцию</h3><div id="lines"></div><button type="button" id="addLine" class="wide">Добавить ингредиент</button>
+  <div class="totals"><p>Себестоимость порции · <output id="cost">—</output></p>
+  <button type="button" id="markupButton" ${entry?'hidden':''}>Добавить наценку</button>
+  <div id="markupFields" ${entry?'':'hidden'}><label>Наценка, %<input id="markup" inputmode="decimal" value="${entry?.markup ?? '200'}"></label>
+  <p>Цена в меню · <output id="menu">—</output></p></div></div>`,entry,() => {
+    if (confirm('Удалить блюдо?')) save({...data,recipes:data.recipes.filter(r => r.id !== entry.id)},'Блюдо удалено.');
+  });
+  function readLines() {
+    return [...$('lines').children].map(row => ({
+      product:row.querySelector('.product').value,
+      quantity:parse(row.querySelector('.quantity').value),
+      unit:row.querySelector('.unit').value
+    }));
+  }
+  function update() {
+    const lines = readLines();
+    let cost = 0;
+    let complete = lines.length > 0;
+    lines.forEach((line,i) => {
+      const p = product(line.product);
+      const value = p && positive(line.quantity) ? lineCost(p,line) : NaN;
+      $('lines').children[i].querySelector('output').textContent = nonnegative(value) ? money(value) : '—';
+      complete = complete && nonnegative(value);
+      cost += value;
+    });
+    const markup = parse($('markup').value);
+    $('cost').textContent = complete && nonnegative(cost) ? money(cost) : '—';
+    $('menu').textContent = complete && nonnegative(markup) && nonnegative(total(cost,markup)) ? money(total(cost,markup)) : '—';
+  }
+  function addLine(line = {}) {
+    const row = document.createElement('div');
+    row.className = 'ingredient';
+    row.innerHTML = `<label>Продукт<select class="product">${option('','Выберите продукт',line.product ?? '')}${data.products.map(p => option(p.id,p.name,line.product)).join('')}</select></label>
+    <div class="grid"><label>Количество<input class="quantity" inputmode="decimal" value="${line.quantity ?? ''}"></label><label>Единица<select class="unit"></select></label></div>
+    <div class="row spread"><span>Стоимость · <output></output></span><button type="button" class="danger">Убрать</button></div>`;
+    const select = row.querySelector('.product');
+    const unit = row.querySelector('.unit');
+    const setUnit = chosen => {
+      const p = product(select.value);
+      unit.disabled = !p;
+      unit.innerHTML = p ? options(chosen ?? {kg:'g',l:'ml',pcs:'pcs'}[units[p.unit][1]],units[p.unit][1]) : option('','—','');
+    };
+    select.oninput = () => setUnit();
+    row.querySelector('button').onclick = () => { row.remove(); update(); };
+    setUnit(line.unit);
+    $('lines').append(row);
+    update();
+  }
+  $('addLine').onclick = () => { addLine(); $('lines').lastElementChild.querySelector('.product').focus(); };
+  $('markupButton').onclick = () => { $('markupFields').hidden = false; $('markupButton').hidden = true; $('markup').focus(); update(); };
+  form.oninput = update;
+  form.onsubmit = event => {
+    event.preventDefault();
+    const r = {id:entry?.id ?? id(),name:$('name').value.trim(),lines:readLines(),markup:$('markupFields').hidden ? 0 : parse($('markup').value)};
+    if (!r.name || !r.lines.length || r.lines.some(line => !line.product || !positive(line.quantity)) || !nonnegative(r.markup)) {
+      $('error').textContent = 'Введите название, выберите ингредиенты и укажите количество больше нуля. Наценка должна быть от 0%.';
+      return;
+    }
+    save({...data,recipes:replace(data.recipes,r)},'Блюдо сохранено.');
+  };
+  (entry?.lines ?? [{}]).forEach(addLine);
+}
+for (const name of ['products','recipes']) $(name+'Tab').onclick = () => {
+  if (!busy) { tab = name; notify(''); render(); void refresh(); }
+};
+function downloadBackup(source) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(source,null,2)],{type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'cafe-copy-' + new Date().toISOString().slice(0,10) + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url),30000);
+}
+$('backup').onclick = () => downloadBackup(data);
+$('oldBackup').onclick = () => { if (oldData) downloadBackup(oldData); };
+$('moveData').onclick = async () => {
+  if (!oldData || hasData()) return;
+  if (await save(oldData,'Данные перенесены в общую базу.')) {
+    try { localStorage.setItem(migrationKey,'1'); } catch {}
+    oldData = undefined;
+    showMigration();
+  }
+};
+$('restore').onclick = () => $('file').click();
+$('file').onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const next = JSON.parse(await file.text());
+    if (!valid(next)) throw Error();
+    if (hasData() && !confirm('Заменить данные в общей базе для всех устройств?')) return;
+    await save(next,'Резервная копия загружена в общую базу.');
+  } catch { notify('Не удалось загрузить копию. Выберите JSON-файл, скачанный из приложения.'); }
+};
+$('access').onsubmit = event => {
+  event.preventDefault();
+  code = $('accessCode').value.trim();
+  if (code) void refresh(true);
+};
+if (code) {
+  notify('Загружаем общую базу…');
+  void refresh(true);
+} else {
+  $('access').hidden = false;
+}
+document.addEventListener('visibilitychange',() => { if (revision >= 0) void refresh(); });
+setInterval(() => { if (revision >= 0) void refresh(); },8000);
+</script>
+</html>
+
+
